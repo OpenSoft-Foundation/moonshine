@@ -1,0 +1,9 @@
+{
+  "name": "moonshine",
+  "description": "Moonshine BIOS bootloader - two-stage x86_64 BIOS bootloader maintained as a standalone repository",
+  "version": "0.1.0",
+  "scripts": {
+    "build": "make",
+    "test": "make test"
+  }
+}

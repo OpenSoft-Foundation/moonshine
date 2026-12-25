@@ -32,6 +32,7 @@
 .equ E820_MAX,       128
 .equ HEADER_LBA,     32
 .equ HEADER_BUF,     0x70000
+.equ MBR_BUF,        0x70200        /* MBR scratch, just past the header */
 .equ PML4_ADDR,      0x10000
 .equ PDPT_ADDR,      0x11000
 .equ PD_ADDR,        0x12000
@@ -267,6 +268,77 @@ pm32:
 .L_loaded:
     mov esi, offset msg_loaded
     call serial_puts32
+
+    /* --- Parse the MBR partition table, if the image has one ------------- */
+    /* Image header fields (see bootinfo.h):
+     *   +40 flags       bit 0 = MBR partition table present
+     *   +44 kernel partition index (0..3, or 0xFFFFFFFF = none)
+     *   +48 system data partition index
+     *   +52 user data partition index
+     * On success the four entries are mirrored into bootinfo at +3136
+     * (16 bytes each) and bootinfo+40 receives the flags value. Empty
+     * MBR slots stay zero because stage 2 zeroed the bootinfo block.
+     */
+    mov eax, dword ptr [HEADER_BUF + 40]         /* header flags */
+    test eax, 1
+    jz .L_no_partitions                          /* legacy flat image */
+    mov dword ptr [BOOTINFO + 40], eax           /* record for the kernel */
+
+    /* Read the MBR (LBA 0) just past the image header buffer. */
+    mov ebx, 0
+    mov edi, MBR_BUF
+    mov ecx, 1
+    call ata_read
+
+    cmp word ptr [MBR_BUF + 510], 0x55AA         /* MBR signature */
+    jne .L_no_partitions
+
+    /* Walk the four 16-byte MBR entries at 0x1BE. */
+    mov esi, MBR_BUF + 0x1BE                     /* entry pointer */
+    mov edi, BOOTINFO + 3136                     /* bootinfo slot pointer */
+    xor edx, edx                                 /* partition index */
+.L_mbr_loop:
+    cmp dword ptr [esi + 8], 0                   /* start LBA */
+    je .L_mbr_next                               /* empty slot */
+
+    /* Build the flags byte: active marker + role bits. */
+    xor bl, bl
+    test byte ptr [esi], 0x80
+    jz .L_mbr_not_active
+    or bl, 0x80                                  /* MOONSHINE_PART_ACTIVE */
+.L_mbr_not_active:
+    cmp edx, dword ptr [HEADER_BUF + 44]         /* kernel index */
+    jne .L_mbr_not_kernel
+    or bl, 0x02                                  /* MOONSHINE_PART_KERNEL */
+.L_mbr_not_kernel:
+    cmp edx, dword ptr [HEADER_BUF + 48]         /* system index */
+    jne .L_mbr_not_system
+    or bl, 0x04                                  /* MOONSHINE_PART_SYSTEM */
+.L_mbr_not_system:
+    cmp edx, dword ptr [HEADER_BUF + 52]         /* user index */
+    jne .L_mbr_not_user
+    or bl, 0x08                                  /* MOONSHINE_PART_USER */
+.L_mbr_not_user:
+
+    /* Copy the entry into bootinfo. */
+    mov byte ptr [edi], bl                       /* flags */
+    mov al, byte ptr [esi + 4]                   /* raw MBR type */
+    mov byte ptr [edi + 1], al
+    mov word ptr [edi + 2], 0                    /* reserved */
+    mov eax, dword ptr [esi + 8]                 /* start LBA */
+    mov dword ptr [edi + 4], eax
+    mov eax, dword ptr [esi + 12]                /* sector count */
+    mov dword ptr [edi + 8], eax
+    mov dword ptr [edi + 12], 0                  /* reserved */
+
+.L_mbr_next:
+    add esi, 16
+    add edi, 16
+    inc edx
+    cmp edx, 4
+    jb .L_mbr_loop
+
+.L_no_partitions:
 
     /* Zero page tables: PML4 + PDPT + 4 PDs = 6 pages at 0x10000. */
     mov edi, PML4_ADDR

@@ -21,6 +21,9 @@
 #define MOONSHINE_STAGE2_SECTORS    31u
 #define MOONSHINE_STAGE2_MAX_SIZE   (MOONSHINE_STAGE2_SECTORS * 512ULL)
 
+/* --- Image header flags (u32 at header offset +40) ---------------------- */
+#define MOONSHINE_HDR_FLAG_PARTITIONS  0x1u  /* disk has an MBR partition table */
+
 /* --- Bootinfo passed to the kernel in RDI ------------------------------- */
 #define MOONSHINE_BOOTINFO_ADDR     0x5000ULL
 #define MOONSHINE_BOOTINFO_MAGIC    0x42534355u   /* "UCSB" little-endian */
@@ -36,6 +39,37 @@ struct moonshine_e820_entry {
     uint32_t acpi_attr;
 } __attribute__((packed));
 
+/*
+ * Partition table inside bootinfo.
+ *
+ * Stage 2 zeroes a 4 KiB bootinfo block at 0x5000. The E820 array occupies
+ * +48 .. +3120 (128 entries x 24 bytes). The partition table lives right
+ * after it, 16-byte aligned:
+ *
+ *   +3136 .. +3200   moonshine_partition[4]
+ *
+ * Stage 2 fills it from the MBR partition table when the image header has
+ * MOONSHINE_HDR_FLAG_PARTITIONS set; otherwise all entries stay zero and
+ * the kernel falls back to the flat (header-provided) kernel LBA.
+ */
+#define MOONSHINE_BOOTINFO_PARTITIONS_OFF  3136u  /* byte offset in bootinfo */
+#define MOONSHINE_PARTITIONS_MAX           4u
+
+#define MOONSHINE_PART_BOOT    0x01u   /* entry flags: boot partition   */
+#define MOONSHINE_PART_KERNEL  0x02u   /* entry flags: kernel partition */
+#define MOONSHINE_PART_SYSTEM  0x04u   /* entry flags: system data      */
+#define MOONSHINE_PART_USER    0x08u   /* entry flags: user data        */
+#define MOONSHINE_PART_ACTIVE  0x80u   /* entry flags: active (0x80 MBR) */
+
+struct moonshine_partition {
+    uint8_t  flags;         /* +0  MOONSHINE_PART_* flags */
+    uint8_t  mbr_type;      /* +1  raw MBR partition type byte */
+    uint16_t reserved;      /* +2  zero */
+    uint32_t start_lba;     /* +4  absolute start LBA on disk */
+    uint32_t num_sectors;   /* +8  partition length in sectors */
+    uint32_t reserved2;     /* +12 zero */
+} __attribute__((packed));  /* 16 bytes per entry */
+
 struct moonshine_bootinfo {
     uint32_t magic;             /* +0  MOONSHINE_BOOTINFO_MAGIC */
     uint32_t version;           /* +4  MOONSHINE_BOOTINFO_VERSION */
@@ -45,7 +79,8 @@ struct moonshine_bootinfo {
     uint64_t kernel_size;       /* +24 size of raw kernel image in bytes */
     uint32_t screen_cols;       /* +32 BIOS text columns */
     uint32_t screen_rows;       /* +36 BIOS text rows */
-    uint32_t reserved0;         /* +40 */
+    uint32_t partitions_flags;  /* +40 MOONSHINE_HDR_FLAG_PARTITIONS if parsed */
     uint32_t reserved1;         /* +44 */
-    struct moonshine_e820_entry e820[MOONSHINE_E820_MAX]; /* +48 */
+    struct moonshine_e820_entry e820[MOONSHINE_E820_MAX]; /* +48 .. +3120 */
+    struct moonshine_partition partitions[MOONSHINE_PARTITIONS_MAX]; /* +3136 */
 } __attribute__((packed));
