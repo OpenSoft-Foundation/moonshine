@@ -399,6 +399,21 @@ vbe_init16:
     mov dword ptr [BOOTINFO + FB_OFF + 44], eax      /* blue_pos */
     mov dword ptr [BOOTINFO + FB_OFF + 48], 1        /* MOONSHINE_FB_TYPE_LINEAR_RGB */
 
+    /* Derive screen text columns/rows from the framebuffer geometry
+     * (8x16 font), so the bootinfo screen fields track the active screen. */
+    xor eax, eax
+    mov ax, word ptr [VBE_MODE_BUF + 18]   /* width  in pixels */
+    mov ebx, 8
+    xor edx, edx
+    div ebx
+    mov dword ptr [BOOTINFO + 32], eax     /* screen_cols = width / 8 */
+    xor eax, eax
+    mov ax, word ptr [VBE_MODE_BUF + 20]   /* height in pixels */
+    mov ebx, 16
+    xor edx, edx
+    div ebx
+    mov dword ptr [BOOTINFO + 36], eax     /* screen_rows = height / 16 */
+
 .Lvbe_done:
     pop ds
     pop es
