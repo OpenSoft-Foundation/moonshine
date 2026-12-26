@@ -40,15 +40,17 @@ struct moonshine_e820_entry {
 } __attribute__((packed));
 
 /*
- * Partition table inside bootinfo.
+ * Tables inside bootinfo.
  *
  * Stage 2 zeroes a 4 KiB bootinfo block at 0x5000. The E820 array occupies
- * +48 .. +3120 (128 entries x 24 bytes). The partition table lives right
- * after it, 16-byte aligned:
+ * +48 .. +3120 (128 entries x 24 bytes), followed by 16 reserved bytes, the
+ * partition table at +3136 .. +3200, and the framebuffer description at
+ * +3200 .. +3256:
  *
  *   +3136 .. +3200   moonshine_partition[4]
+ *   +3200 .. +3256   moonshine_framebuffer
  *
- * Stage 2 fills it from the MBR partition table when the image header has
+ * Stage 2 fills the partition table from the MBR when the image header has
  * MOONSHINE_HDR_FLAG_PARTITIONS set; otherwise all entries stay zero and
  * the kernel falls back to the flat (header-provided) kernel LBA.
  */
@@ -70,6 +72,36 @@ struct moonshine_partition {
     uint32_t reserved2;     /* +12 zero */
 } __attribute__((packed));  /* 16 bytes per entry */
 
+/*
+ * Linear framebuffer description filled by Moonshine using VBE.
+ *
+ * Stage 2 selects a 32-bit direct-color VBE mode with a linear framebuffer
+ * (preferring 1024x768), sets it before entering protected mode, and stores
+ * the resulting geometry at bootinfo + MOONSHINE_BOOTINFO_FRAMEBUFFER_OFF
+ * (immediately after the partition table). If no suitable VBE mode is
+ * available, "type" stays zero (MOONSHINE_FB_TYPE_NONE) and kernels should
+ * fall back to a VGA text console.
+ */
+#define MOONSHINE_BOOTINFO_FRAMEBUFFER_OFF  3200u  /* byte offset in bootinfo */
+#define MOONSHINE_FB_TYPE_NONE              0u
+#define MOONSHINE_FB_TYPE_LINEAR_RGB        1u
+
+struct moonshine_framebuffer {
+    uint64_t address;           /* +0  physical address of linear framebuffer */
+    uint32_t pitch;             /* +8  bytes per scanline */
+    uint32_t width;             /* +12 pixels per scanline */
+    uint32_t height;            /* +16 scanlines */
+    uint32_t bpp;               /* +20 bits per pixel */
+    uint32_t red_mask_size;     /* +24 red channel bits */
+    uint32_t red_pos;           /* +28 red channel bit position */
+    uint32_t green_mask_size;   /* +32 green channel bits */
+    uint32_t green_pos;         /* +36 green channel bit position */
+    uint32_t blue_mask_size;    /* +40 blue channel bits */
+    uint32_t blue_pos;          /* +44 blue channel bit position */
+    uint32_t type;              /* +48 MOONSHINE_FB_TYPE_* */
+    uint32_t reserved;          /* +52 zero */
+} __attribute__((packed));      /* 56 bytes */
+
 struct moonshine_bootinfo {
     uint32_t magic;             /* +0  MOONSHINE_BOOTINFO_MAGIC */
     uint32_t version;           /* +4  MOONSHINE_BOOTINFO_VERSION */
@@ -82,5 +114,7 @@ struct moonshine_bootinfo {
     uint32_t partitions_flags;  /* +40 MOONSHINE_HDR_FLAG_PARTITIONS if parsed */
     uint32_t reserved1;         /* +44 */
     struct moonshine_e820_entry e820[MOONSHINE_E820_MAX]; /* +48 .. +3120 */
-    struct moonshine_partition partitions[MOONSHINE_PARTITIONS_MAX]; /* +3136 */
+    uint8_t reserved2[16];      /* +3120 .. +3136 (keeps partitions 16-byte aligned) */
+    struct moonshine_partition partitions[MOONSHINE_PARTITIONS_MAX]; /* +3136 .. +3200 */
+    struct moonshine_framebuffer framebuffer; /* +3200 .. +3256 */
 } __attribute__((packed));

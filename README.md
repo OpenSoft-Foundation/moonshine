@@ -41,7 +41,10 @@ python3 tools/mkimage.py \
 ```
 
 The kernel is loaded at `0x100000` and entered with the bootinfo pointer in
-`RDI`. See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the complete contract.
+`RDI`. Before entering protected mode stage 2 also asks VBE for a 32-bit
+linear framebuffer mode (preferring 1024x768) and records its geometry in
+bootinfo, leaving the framebuffer fields zero when VBE is unavailable. See
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the complete contract.
 
 ## Repository layout
 

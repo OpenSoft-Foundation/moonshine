@@ -52,16 +52,23 @@ Stage 2 is linked at `0x8000` and runs first in 16-bit real mode:
 1. Initializes COM1 and prints `Moonshine stage 2`.
 2. Enables A20, collects the E820 map (up to 128 entries) into bootinfo,
    and initializes the screen geometry fields to 80 columns x 25 rows.
-3. Switches to 32-bit protected mode.
-4. Reads the image header from LBA 32, validates it, and loads the kernel
+3. Queries VBE (`INT 10h` functions `4F00h`/`4F01h`/`4F02h`) and, when
+   available, selects a 32-bit direct-color linear-framebuffer mode,
+   preferring 1024x768, then 800x600, then 640x480, then any other valid
+   mode at least 640x480 that fits in video memory and below 4 GiB. The
+   chosen geometry is written to the bootinfo framebuffer structure. If no
+   suitable mode exists, the framebuffer type stays zero and the kernel can
+   fall back to VGA text.
+4. Switches to 32-bit protected mode.
+5. Reads the image header from LBA 32, validates it, and loads the kernel
    with ATA PIO to `0x100000`, in chunks of at most 128 sectors.
-5. Builds 2 MiB identity mappings for the first 4 GiB:
+6. Builds 2 MiB identity mappings for the first 4 GiB:
    - PML4 at `0x10000`, entry 0 -> PDPT at `0x11000`
    - PDPT entries 0..3 -> page directories at `0x12000..0x15000`
    - 2048 PDEs, each `present | writable | PS`, covering `0..0xFFFFFFFF`
-6. Enables PAE, loads CR3, sets `EFER.LME | EFER.NXE`, enables paging, loads
+7. Enables PAE, loads CR3, sets `EFER.LME | EFER.NXE`, enables paging, loads
    a flat 64-bit GDT, and enters long mode.
-7. Loads 64-bit data segments, sets `RSP = 0x90000`, places the bootinfo
+8. Loads 64-bit data segments, sets `RSP = 0x90000`, places the bootinfo
    address in `RDI`, and jumps to `0x100000`.
 
 If any check fails, stage 2 reports an error to the serial console and halts.
@@ -81,8 +88,12 @@ entering the kernel. The kernel receives its address in `RDI`.
 | +24 | 8 | kernel image size in bytes |
 | +32 | 4 | text columns (stage 2 currently writes 80) |
 | +36 | 4 | text rows (stage 2 currently writes 25) |
-| +40 | 8 | reserved, zero |
+| +40 | 4 | partition flags (`MOONSHINE_HDR_FLAG_PARTITIONS` when the MBR was parsed) |
+| +44 | 4 | reserved, zero |
 | +48 | 128 x 24 | E820 entries |
+| +3120 | 16 | reserved (padding to the 16-byte-aligned partition table) |
+| +3136 | 4 x 16 | partition entries |
+| +3200 | 56 | framebuffer description |
 
 Each E820 entry is packed as:
 
@@ -94,6 +105,50 @@ Each E820 entry is packed as:
 | +20 | 4 | ACPI 3.0 attributes (default `1` if BIOS returns 20 bytes) |
 
 The bootinfo block is zeroed first, so unused E820 slots are zero.
+
+### Partition entries
+
+When the image header has the partition flag set, stage 2 parses the MBR
+partition table and mirrors each non-empty slot into the four bootinfo
+entries:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| +0 | 1 | role/status flags: `0x01` boot, `0x02` kernel, `0x04` system, `0x08` user, `0x80` active |
+| +1 | 1 | raw MBR partition type byte |
+| +2 | 2 | reserved, zero |
+| +4 | 4 | absolute start LBA on disk |
+| +8 | 4 | partition length in sectors |
+| +12 | 4 | reserved, zero |
+
+Empty slots remain zero; kernels fall back to the kernel LBA from the image
+header when no partition table was mirrored.
+
+### Framebuffer description
+
+Stage 2 fills this structure after programming a VBE linear-framebuffer mode.
+If no suitable mode is available the whole structure stays zero (in
+particular `type == MOONSHINE_FB_TYPE_NONE`).
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| +0 | 8 | physical address of the linear framebuffer (high half zero) |
+| +8 | 4 | bytes per scanline (pitch) |
+| +12 | 4 | horizontal resolution in pixels |
+| +16 | 4 | vertical resolution in scanlines |
+| +20 | 4 | bits per pixel (stage 2 selects 32) |
+| +24 | 4 | red channel mask size in bits |
+| +28 | 4 | red channel bit position |
+| +32 | 4 | green channel mask size in bits |
+| +36 | 4 | green channel bit position |
+| +40 | 4 | blue channel mask size in bits |
+| +44 | 4 | blue channel bit position |
+| +48 | 4 | framebuffer type: `0` none, `1` linear RGB (`MOONSHINE_FB_TYPE_LINEAR_RGB`) |
+| +52 | 4 | reserved, zero |
+
+The framebuffer lies below 4 GiB, so it is covered by the identity mappings
+installed by stage 2. Kernels should still validate the geometry and mask
+fields before using the memory.
 
 ## Kernel entry state
 

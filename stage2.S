@@ -15,21 +15,27 @@
  *   LBA 33...    kernel raw binary
  *
  * Bootinfo layout (see include/moonshine/bootinfo.h):
- *   +0   magic "UCSB" (0x42534355)
- *   +4   version
- *   +8   boot drive
- *   +12  e820 count
- *   +16  kernel physical address
- *   +24  kernel size in bytes
- *   +32  screen columns
- *   +36  screen rows
- *   +40  reserved (8 bytes)
- *   +48  e820 array (24 bytes each)
+ *   +0    magic "UCSB" (0x42534355)
+ *   +4    version
+ *   +8    boot drive
+ *   +12   e820 count
+ *   +16   kernel physical address
+ *   +24   kernel size in bytes
+ *   +32   screen columns
+ *   +36   screen rows
+ *   +40   partition flags (header flags if MBR parsed)
+ *   +44   reserved
+ *  48    e820 array (128 x 24 bytes)
+ *   +3136 partition table (4 x 16 bytes)
+ *   +3200 framebuffer description (56 bytes, filled by VBE setup)
  */
 
 .equ BOOTINFO,       0x5000
 .equ E820_BUF,       0x5030
 .equ E820_MAX,       128
+.equ FB_OFF,         3200        /* bootinfo + framebuffer struct */
+.equ VBE_INFO_BUF,   0x6000      /* 512-byte VBE controller info */
+.equ VBE_MODE_BUF,   0x6200      /* 256-byte VBE mode info */
 .equ HEADER_LBA,     32
 .equ HEADER_BUF,     0x70000
 .equ MBR_BUF,        0x70200        /* MBR scratch, just past the header */
@@ -112,6 +118,9 @@ _start16:
     mov si, offset msg_e820
     call serial_puts16
 
+    /* Set up a linear VBE framebuffer if the firmware supports one. */
+    call vbe_init16
+
     /* Enter 32-bit protected mode. */
     cli
     lgdt [gdt_ptr]
@@ -179,6 +188,221 @@ serial_puts16:
 .L_sps16_done:
     pop si
     pop ax
+    ret
+
+/* ------------------------------------------------------------------------- */
+/* VBE framebuffer setup (real mode, before entering protected mode)         */
+/*                                                                           */
+/* Requests a 32bpp direct-color linear framebuffer mode, preferring           */
+/* 1024x768, then 800x600, then 640x480, then any valid 32bpp LFB mode.       */
+/* On success fills bootinfo + FB_OFF (MOONSHINE_FB_TYPE_LINEAR_RGB); on      */
+/* failure leaves it zeroed so the kernel falls back to VGA text.             */
+/* ------------------------------------------------------------------------- */
+
+vbe_init16:
+    pusha
+    push es
+    push ds
+    xor ax, ax
+    mov es, ax
+    mov ds, ax
+
+    /* Get VBE controller information (request VBE 2.0+ fields). */
+    mov dword ptr [VBE_INFO_BUF], 0x32454256   /* "VBE2" */
+    mov di, VBE_INFO_BUF
+    mov ax, 0x4f00
+    xor cx, cx
+    int 0x10
+    push ax
+    xor ax, ax
+    mov ds, ax
+    pop ax
+    cmp ax, 0x004f
+    jne .Lvbe_done
+    cmp dword ptr [VBE_INFO_BUF], 0x41534556   /* "VESA" */
+    jne .Lvbe_done
+
+    mov ax, word ptr [VBE_INFO_BUF + 0x0e]     /* video mode list offset */
+    mov word ptr [mode_list_off], ax
+    mov ax, word ptr [VBE_INFO_BUF + 0x10]     /* video mode list segment */
+    mov word ptr [mode_list_seg], ax
+    mov ax, word ptr [VBE_INFO_BUF + 0x12]     /* total memory in 64 KiB blocks */
+    mov word ptr [vbe_mem_blocks], ax
+    mov ax, word ptr [mode_list_off]
+    mov word ptr [scan_off], ax
+
+    mov word ptr [best_mode], 0
+    mov byte ptr [best_rank], 0xff
+
+.Lvbe_scan_loop:
+    mov ax, word ptr [mode_list_seg]
+    mov es, ax
+    mov si, word ptr [scan_off]
+    mov cx, word ptr es:[si]
+    add word ptr [scan_off], 2
+    xor ax, ax
+    mov es, ax
+    cmp cx, 0xffff
+    je .Lvbe_scan_done
+    test cx, cx
+    jz .Lvbe_scan_done
+    mov word ptr [cur_mode], cx
+
+    mov di, VBE_MODE_BUF
+    mov ax, 0x4f01
+    int 0x10
+    push ax
+    xor ax, ax
+    mov ds, ax
+    pop ax
+    cmp ax, 0x004f
+    jne .Lvbe_scan_next
+
+    /* Supported + linear framebuffer attributes. */
+    mov ax, word ptr [VBE_MODE_BUF + 0]
+    and ax, 0x0081
+    cmp ax, 0x0081
+    jne .Lvbe_scan_next
+    cmp byte ptr [VBE_MODE_BUF + 27], 6        /* direct color model */
+    jne .Lvbe_scan_next
+    cmp byte ptr [VBE_MODE_BUF + 25], 32       /* 32bpp */
+    jne .Lvbe_scan_next
+    cmp word ptr [VBE_MODE_BUF + 16], 0        /* pitch */
+    je .Lvbe_scan_next
+    cmp dword ptr [VBE_MODE_BUF + 40], 0       /* framebuffer address */
+    je .Lvbe_scan_next
+    cmp word ptr [VBE_MODE_BUF + 18], 640      /* width */
+    jb .Lvbe_scan_next
+    cmp word ptr [VBE_MODE_BUF + 20], 480      /* height */
+    jb .Lvbe_scan_next
+
+    /* Pitch must be wide enough for 32 bits per pixel. */
+    movzx eax, word ptr [VBE_MODE_BUF + 18]
+    shl eax, 2
+    movzx ebx, word ptr [VBE_MODE_BUF + 16]
+    cmp ebx, eax
+    jb .Lvbe_scan_next
+
+    /* Ensure the framebuffer fits in video memory and below 4 GiB, where
+     * stage 2's identity map and the 32-bit VBE base address live. */
+    movzx eax, word ptr [VBE_MODE_BUF + 16]
+    movzx ecx, word ptr [VBE_MODE_BUF + 20]
+    imul eax, ecx
+    movzx ebx, word ptr [vbe_mem_blocks]
+    shl ebx, 16
+    test ebx, ebx
+    jz .Lvbe_mem_ok
+    cmp eax, ebx
+    ja .Lvbe_scan_next
+.Lvbe_mem_ok:
+    mov ecx, eax
+    mov eax, dword ptr [VBE_MODE_BUF + 40]
+    add eax, ecx
+    jc .Lvbe_scan_next
+
+    /* Rank preferred resolutions: 1024x768 > 800x600 > 640x480 > other. */
+    xor al, al
+    cmp word ptr [VBE_MODE_BUF + 18], 1024
+    jne .Lvbe_rank_800
+    cmp word ptr [VBE_MODE_BUF + 20], 768
+    jne .Lvbe_rank_800
+    mov al, 3
+    jmp .Lvbe_rank_done
+.Lvbe_rank_800:
+    cmp word ptr [VBE_MODE_BUF + 18], 800
+    jne .Lvbe_rank_640
+    cmp word ptr [VBE_MODE_BUF + 20], 600
+    jne .Lvbe_rank_640
+    mov al, 2
+    jmp .Lvbe_rank_done
+.Lvbe_rank_640:
+    cmp word ptr [VBE_MODE_BUF + 18], 640
+    jne .Lvbe_rank_done
+    cmp word ptr [VBE_MODE_BUF + 20], 480
+    jne .Lvbe_rank_done
+    mov al, 1
+.Lvbe_rank_done:
+    cmp word ptr [best_mode], 0
+    je .Lvbe_take_mode
+    cmp al, byte ptr [best_rank]
+    jbe .Lvbe_scan_next
+.Lvbe_take_mode:
+    mov cx, word ptr [cur_mode]
+    mov word ptr [best_mode], cx
+    mov byte ptr [best_rank], al
+    cmp al, 3
+    je .Lvbe_scan_done
+
+.Lvbe_scan_next:
+    jmp .Lvbe_scan_loop
+
+.Lvbe_scan_done:
+    mov cx, word ptr [best_mode]
+    test cx, cx
+    jz .Lvbe_done
+
+    /* Re-query the chosen mode info and program the mode with LFB enabled. */
+    mov di, VBE_MODE_BUF
+    mov ax, 0x4f01
+    int 0x10
+    push ax
+    xor ax, ax
+    mov ds, ax
+    pop ax
+    cmp ax, 0x004f
+    jne .Lvbe_done
+
+    mov bx, word ptr [best_mode]
+    or bx, 0x4000                              /* linear framebuffer bit */
+    mov ax, 0x4f02
+    int 0x10
+    push ax
+    xor ax, ax
+    mov ds, ax
+    pop ax
+    cmp al, 0x4f
+    jne .Lvbe_done
+
+    /* Populate bootinfo.framebuffer (MOONSHINE_BOOTINFO_FRAMEBUFFER_OFF). */
+    mov eax, dword ptr [VBE_MODE_BUF + 40]
+    mov dword ptr [BOOTINFO + FB_OFF + 0], eax
+    mov dword ptr [BOOTINFO + FB_OFF + 4], 0
+    xor eax, eax
+    mov ax, word ptr [VBE_MODE_BUF + 16]
+    mov dword ptr [BOOTINFO + FB_OFF + 8], eax       /* pitch */
+    xor eax, eax
+    mov ax, word ptr [VBE_MODE_BUF + 18]
+    mov dword ptr [BOOTINFO + FB_OFF + 12], eax      /* width */
+    xor eax, eax
+    mov ax, word ptr [VBE_MODE_BUF + 20]
+    mov dword ptr [BOOTINFO + FB_OFF + 16], eax      /* height */
+    xor eax, eax
+    mov al, byte ptr [VBE_MODE_BUF + 25]
+    mov dword ptr [BOOTINFO + FB_OFF + 20], eax      /* bpp */
+    xor eax, eax
+    mov al, byte ptr [VBE_MODE_BUF + 31]
+    mov dword ptr [BOOTINFO + FB_OFF + 24], eax      /* red_mask_size */
+    xor eax, eax
+    mov al, byte ptr [VBE_MODE_BUF + 32]
+    mov dword ptr [BOOTINFO + FB_OFF + 28], eax      /* red_pos */
+    xor eax, eax
+    mov al, byte ptr [VBE_MODE_BUF + 33]
+    mov dword ptr [BOOTINFO + FB_OFF + 32], eax      /* green_mask_size */
+    xor eax, eax
+    mov al, byte ptr [VBE_MODE_BUF + 34]
+    mov dword ptr [BOOTINFO + FB_OFF + 36], eax      /* green_pos */
+    xor eax, eax
+    mov al, byte ptr [VBE_MODE_BUF + 35]
+    mov dword ptr [BOOTINFO + FB_OFF + 40], eax      /* blue_mask_size */
+    xor eax, eax
+    mov al, byte ptr [VBE_MODE_BUF + 36]
+    mov dword ptr [BOOTINFO + FB_OFF + 44], eax      /* blue_pos */
+    mov dword ptr [BOOTINFO + FB_OFF + 48], 1        /* MOONSHINE_FB_TYPE_LINEAR_RGB */
+
+.Lvbe_done:
+    pop ds
+    pop es
+    popa
     ret
 
 /* ------------------------------------------------------------------------- */
@@ -643,3 +867,10 @@ cur_lba:       .long 0
 cur_dest:      .long 0
 sectors_left:  .long 0
 chunk_count:   .long 0
+mode_list_off: .word 0
+mode_list_seg: .word 0
+vbe_mem_blocks:.word 0
+scan_off:      .word 0
+cur_mode:      .word 0
+best_mode:     .word 0
+best_rank:     .byte 0
