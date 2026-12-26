@@ -3,8 +3,18 @@
 # This repository is intentionally self-contained: it builds its own stages
 # and ships its own image builder. Kernel projects consume its outputs.
 
-AS       ?= as
-LD       ?= ld
+# Target is x86_64. On x86_64 hosts use the native toolchain; on other hosts
+# default to the x86_64 cross-toolchain (for example gcc-x86-64-linux-gnu /
+# binutils-x86-64-linux-gnu on Debian/Ubuntu). Override CROSS_COMPILE as needed.
+HOST_ARCH := $(shell uname -m)
+ifneq ($(filter x86_64 amd64,$(HOST_ARCH)),)
+CROSS_COMPILE ?=
+else
+CROSS_COMPILE ?= x86_64-linux-gnu-
+endif
+
+AS       := $(CROSS_COMPILE)as
+LD       := $(CROSS_COMPILE)ld
 PYTHON   ?= python3
 BUILD    ?= build
 
